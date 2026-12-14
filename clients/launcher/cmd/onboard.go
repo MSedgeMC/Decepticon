@@ -296,7 +296,7 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 		customOpenAIAPIBase string
 		customOpenAIAPIKey  string
 		customOpenAIModel   string
-		profile             string
+		profile             = defaultModelProfile(existingEnv)
 		language            = "en"
 		useLangSmith        bool
 		langSmithKey        string
@@ -1297,4 +1297,14 @@ func ollamaUnusableError(probe ollamaProbeResult, baseURL string) error {
 			"  ollama show qwen3-coder:30b   # capabilities should list 'tools'\n"+
 			"  decepticon onboard --reset",
 		baseURL)
+}
+
+// defaultModelProfile preserves the configured profile when the settings
+// wizard is re-run, instead of silently resetting it to the eco default.
+func defaultModelProfile(existingEnv map[string]string) string {
+	switch profile := strings.ToLower(strings.TrimSpace(existingEnv["DECEPTICON_MODEL_PROFILE"])); profile {
+	case "eco", "max", "test":
+		return profile
+	}
+	return "eco"
 }
