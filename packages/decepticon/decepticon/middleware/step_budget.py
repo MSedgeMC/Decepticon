@@ -13,9 +13,11 @@ tool-calling or re-reporting until LangGraph kills the run and discards
 everything collected. Stripping ``tools`` is the graceful sibling of the
 runtime cap: the loop ends by the model delivering its result.
 
-The step estimate approximates graph supersteps from the current user turn's message count
-(one model round ≈ one message per step in a linear ReAct loop). It is an
-approximation by design — cheap, monotonic, and directionally correct; the
+The step estimate starts from the current user turn's message count (one model
+round ≈ one message per step in a linear ReAct loop) and is raised to the
+graph's own superstep count when LangGraph exposes it: the runtime cap counts
+every node run (model, tools, and each middleware hook node), so on
+subagent-heavy work the message estimate alone lags far behind (#1213). The
 hard cap stays with the runtime.
 """
 
@@ -40,6 +42,42 @@ RECURSION_MARGIN = 50
 def effective_recursion_limit(budget: int) -> int:
     """LangGraph recursion_limit for a given step budget (budget + margin)."""
     return budget + RECURSION_MARGIN
+
+
+def _graph_supersteps_used() -> int | None:
+    """Supersteps consumed by the current graph invocation, when observable.
+
+    LangGraph's ``recursion_limit`` counts Pregel supersteps: every node run,
+    including tool nodes and each middleware hook node. The message estimate
+    below misses those nodes on subagent-heavy runs, so the budget never fired
+    before ``GraphRecursionError`` (issue #1213). The Pregel scratchpad carries
+    the loop's own ``step`` / ``stop`` pair; the ``langgraph_step`` metadata is
+    the fallback when the scratchpad is not exposed.
+    """
+    try:
+        from langgraph.config import get_config
+
+        config = get_config()
+    except Exception:  # pragma: no cover - outside a LangGraph run
+        return None
+    if not config:
+        return None
+    limit = config.get("recursion_limit")
+    if not isinstance(limit, int):
+        return None
+    scratchpad = (config.get("configurable") or {}).get("__pregel_scratchpad")
+    step = getattr(scratchpad, "step", None)
+    stop = getattr(scratchpad, "stop", None)
+    if isinstance(step, int) and isinstance(stop, int):
+        remaining = stop - step
+    else:
+        step = (config.get("metadata") or {}).get("langgraph_step")
+        if not isinstance(step, int):
+            return None
+        remaining = limit - step
+    # A fresh loop starts one superstep above the checkpoint; clamp instead
+    # of reporting a negative count on the first observation.
+    return max(0, limit - remaining)
 
 
 class StepBudgetMiddleware(AgentMiddleware):
@@ -93,6 +131,9 @@ class StepBudgetMiddleware(AgentMiddleware):
             0,
         )
         steps = len(messages) - turn_start
+        graph_steps = _graph_supersteps_used()
+        if graph_steps is not None:
+            steps = max(steps, graph_steps)
         if steps >= self._total:
             return (
                 f"[step budget] HARD STOP REACHED — {steps} of {self._total} steps. "

@@ -3,6 +3,7 @@
 from typing import Any
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -99,3 +100,39 @@ def test_interrupt_resume_retains_the_same_turn_limit_and_new_input_gets_a_fresh
     assert result["messages"][-1].content == "finished"
     followup = graph.invoke({"messages": [HumanMessage(content="new work")]}, config)
     assert followup.get("__interrupt__")
+
+
+class _SuperstepInflatorA(AgentMiddleware):
+    """Adds one graph superstep (a node) without adding messages."""
+
+    def before_model(self, state, runtime):
+        return None
+
+
+class _SuperstepInflatorB(_SuperstepInflatorA):
+    """A second distinct middleware node, to inflate supersteps further."""
+
+
+def test_subagent_heavy_supersteps_still_reach_the_graceful_stop():
+    """Recursion limit counts supersteps, not messages (issue #1213).
+
+    Middleware hook nodes, tool nodes and parallel pushes consume the
+    LangGraph limit while adding few or no messages. A message-counting
+    budget therefore never fires and the run dies on GraphRecursionError.
+    """
+    graph = create_agent(
+        ToolLoopModel(),
+        tools=[work],
+        middleware=[
+            _SuperstepInflatorA(),
+            _SuperstepInflatorB(),
+            StepBudgetMiddleware(total_steps=100),
+        ],
+        checkpointer=InMemorySaver(),
+    )
+    config = {
+        "configurable": {"thread_id": "owned-offline-supersteps"},
+        "recursion_limit": effective_recursion_limit(100),
+    }
+    result = graph.invoke({"messages": [HumanMessage(content="bounded work")]}, config)
+    assert result["messages"][-1].content == "finished"
